@@ -1,0 +1,46 @@
+# Luồng request:  client -> ai-agent-service -> weather-tool-service
+# Luồng telemetry: agent/tool -> OTel Collector -> Jaeger (traces) + span_metrics -> Prometheus -> Jaeger Monitor
+x-otel-common: &otel-common
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+  OTEL_TRACES_SAMPLER: parentbased_always_on
+
+services:
+  agent:
+    build: .
+    command: uvicorn app.agent:app --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+    environment:
+      <<: *otel-common
+      OTEL_SERVICE_NAME: ai-agent-service
+      TOOL_URL: http://weather-tool:8001/weather
+    depends_on: [weather-tool, otel-collector]
+
+  weather-tool:
+    build: .
+    command: uvicorn app.tool:app --host 0.0.0.0 --port 8001
+    environment:
+      <<: *otel-common
+      OTEL_SERVICE_NAME: weather-tool-service
+    depends_on: [otel-collector]
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on: [jaeger]
+
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  jaeger:
+    image: cr.jaegertracing.io/jaegertracing/jaeger:2.23.0
+    command: ["--config=/etc/jaeger/config.yaml"]
+    ports: ["16686:16686"]
+    volumes:
+      - ./jaeger-config.yaml:/etc/jaeger/config.yaml:ro
+    depends_on: [prometheus]
