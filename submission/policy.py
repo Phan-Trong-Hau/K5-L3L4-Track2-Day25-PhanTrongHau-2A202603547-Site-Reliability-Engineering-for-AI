@@ -19,12 +19,12 @@ import time
 # --------------------------------------------------------------------------
 CONFIG = {
     "primary_model": "main-large",
-    "fallback_model": None,          # e.g. "fallback-small"; None = no fallback
-    "max_attempts": 1,               # total tries per model (1 = no retry)
-    "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    "fallback_model": "fallback-small",  # 12 slots, ~2x faster: degrade quality, keep availability
+    "max_attempts": 3,               # total tries per model (1 = no retry)
+    "request_timeout_s": 3.0,         # per provider call
+    "max_inflight": 14,              # gateway concurrency cap (C)
+    "tenant_rate_per_s": 9.0,        # token-bucket refill per tenant, requests/s (C)
+    "tenant_burst": 14,               # token-bucket capacity per tenant (C)
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -40,32 +40,65 @@ def backoff_delay(attempt: int, retry_after_s: float | None, rng: random.Random)
     else None. TODO: exponential backoff with full jitter, honour retry-after,
     and cap the delay so a retry never blows the TTFT SLO on its own.
     """
-    return 0.0
+    ceiling = min(BACKOFF_CAP_S, BACKOFF_BASE_S * (2 ** max(0, attempt - 1)))
+    delay = rng.uniform(0.0, ceiling)                     # full jitter
+    if retry_after_s is not None:
+        delay = max(delay, min(float(retry_after_s), RETRY_AFTER_CAP_S))
+    return delay
+
+
+BACKOFF_BASE_S = 0.05
+BACKOFF_CAP_S = 0.4
+RETRY_AFTER_CAP_S = 2.0
+RETRYABLE = frozenset({429, 502, 503, 504})
 
 
 def is_retryable(status: int) -> bool:
-    """Which provider statuses are worth retrying? TODO: decide and justify."""
-    return False
+    """Transient statuses only: 429 (rate limit), 502/503/504 (provider hiccup,
+    overload, timeout). 4xx such as 400/401 will fail again identically."""
+    return status in RETRYABLE
 
 
 # --------------------------------------------------------------------------
 # B2 · Circuit breaker (one instance per model)
 # --------------------------------------------------------------------------
 class CircuitBreaker:
-    """TODO: closed -> open after N consecutive failures -> half-open after
-    `reset_s` (let one probe through) -> closed on success / open on failure.
-    The starter never opens, so every request keeps hammering a dead model."""
+    """closed -> open after N consecutive failures -> half-open after `reset_s`
+    (one probe only) -> closed on success / open on failure."""
 
     def __init__(self, failure_threshold: int, reset_s: float):
         self.failure_threshold = failure_threshold
         self.reset_s = reset_s
         self.state = "closed"
+        self.failures = 0
+        self.opened_at = 0.0
+        self.probing = False
+        self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            if self.state == "closed":
+                return True
+            if self.state == "open" and now() - self.opened_at >= self.reset_s:
+                self.state = "half_open"
+                self.probing = False
+            if self.state == "half_open" and not self.probing:
+                self.probing = True
+                return True
+            return False
 
     def record(self, success: bool) -> None:
-        pass
+        with self.lock:
+            if success:
+                self.failures = 0
+                self.state = "closed"
+                self.probing = False
+                return
+            self.failures += 1
+            if self.state == "half_open" or self.failures >= self.failure_threshold:
+                self.state = "open"
+                self.opened_at = now()
+                self.probing = False
 
 
 # --------------------------------------------------------------------------
@@ -80,9 +113,18 @@ class TokenBucket:
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.lock = threading.Lock()
+        self.tokens = float(burst)
+        self.ts = now()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            t = now()
+            self.tokens = min(float(self.burst), self.tokens + (t - self.ts) * self.rate_per_s)
+            self.ts = t
+            if self.tokens >= 1.0:
+                self.tokens -= 1.0
+                return True
+            return False
 
 
 # --------------------------------------------------------------------------
@@ -93,8 +135,9 @@ def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     (fast failure) instead of queueing a request that will miss the SLO anyway.
     `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
     p95 TTFT of the last ~50 completed requests (None until enough data).
-    TODO: shed on CONFIG["max_inflight"] and/or on latency."""
-    return False
+    Shed on the concurrency cap (queue length ~ inflight - slots) only; latency
+    is a lagging signal and would oscillate."""
+    return inflight >= CONFIG["max_inflight"]
 
 
 def now() -> float:
